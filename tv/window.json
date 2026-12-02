@@ -1,0 +1,18 @@
+{
+  "cameraHfovDeg": 42.1,
+  "cameraY": 0.43,
+  "cameraZ": 0.03,
+  "cameraTiltDeg": 0.7,
+  "predictMs": 30,
+  "renderScale": 0.6,
+  "referenceZ": 1.91,
+  "defaultEye": [
+    0,
+    0.74,
+    1.91
+  ],
+  "screenW": 1.43,
+  "screenH": 0.8,
+  "drawToPhotonMs": 50,
+  "phonePrediction": true
+}

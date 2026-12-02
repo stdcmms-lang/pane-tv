@@ -1,0 +1,23 @@
+# secrets and local settings
+.env
+
+# the assistant's logs, fetched from the TV
+logs/
+
+# build output
+build/
+facetrack/facetrack
+snapshot.jpg
+ios/build/
+ios/*.xcodeproj/
+*.log
+
+# fetched on first build (facetrack/build.sh)
+third_party/libfacedetection/
+# large CC0 downloads, only needed to rebuild app/environment.js (see the README next to them)
+third_party/polyhaven-lilienstein/*.jpg
+third_party/polyhaven-lilienstein/*.hdr
+
+__pycache__/
+*.pyc
+.DS_Store

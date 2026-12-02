@@ -1,0 +1,749 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pane TV</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { position: fixed; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+  #hud { position: fixed; left: 24px; top: 18px; color: #9fe; font: 22px/1.4 monospace; text-shadow: 0 0 4px #000; white-space: pre; }
+  #marker { position: fixed; left: 0; right: 0; top: 0; bottom: 0; background: #181818; display: none; align-items: center; justify-content: center; z-index: 10; }
+  #marker img { display: block; }
+  /* Fixed to the bottom edge so it never moves the marker off-centre. */
+  #markerStatus { position: fixed; left: 0; right: 0; bottom: 2.5vh; text-align: center; color: #bbb; font: 24px/1.3 monospace; }
+  .crosshair { position: fixed; width: 24px; height: 24px; margin: -12px; pointer-events: none; display: none; border: 2px solid; border-radius: 50%; box-sizing: border-box; }
+  .crosshair:after { content: "+"; position: absolute; font: 24px/20px monospace; left: 3px; top: 0; }
+  #help { position: fixed; right: 24px; bottom: 18px; color: #789; font: 18px monospace; text-shadow: 0 0 4px #000; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="marker"><img src="marker.png" alt="Screen calibration marker"><div id="markerStatus"></div></div>
+<div id="rawEye" class="crosshair" style="color:#f90"></div><div id="predictedEye" class="crosshair" style="color:#0ff"></div>
+<div id="hud">starting…</div>
+<script src="environment.js"></script>
+<script src="marker-config.js"></script>
+<script src="phone-tracker.js"></script>
+<div id="help">blue: source · yellow: talk on/off · OK: next view · ◀ ▶: smoothing · red/green: parallax · ▲▼: info · Back: quit</div>
+<script>
+// Head-tracked window: renders a scene "behind" the screen from wherever your
+// eyes are, as reported by facetrack through relay.py (ws://127.0.0.1:5006).
+// Views: the camera with the face box, a mirror sphere floating in a meadow (a real
+// 360° photo), and a grid box (handy for calibration).
+// Geometry in metres: screen centred at the origin in the z = 0 plane, x to
+// your right, y up, z towards you. The webcam sits centred on top of the screen.
+"use strict";
+
+var SETTINGS = {
+  screenW: 1.43, screenH: 0.80,   // 65" 16:9 panel, visible area
+  boxDepth: 1.2,
+  cameraHfovDeg: 70,              // horizontal field of view at 640x480 (refined by calibration)
+  cameraY: 0.42,                  // camera height above the screen centre
+  cameraZ: 0.02,                  // lens in front of the screen plane
+  cameraTiltDeg: 0,               // positive = tilted down
+  eyeSpacing: 0.063,              // interpupillary distance (adult average)
+  drawToPhotonMs: 50, phonePrediction: true,
+  predictMs: 60,                  // extrapolate to hide tracking + display lag
+  smoothingLevel: 2,              // 0 (lightest) .. 5 (heaviest); ◀ ▶ on the remote
+  parallax: 0.5,                  // how far the viewpoint moves per metre you move (1 = physically exact); red/green keys
+  renderScale: 0.667,             // draw at this fraction of 1920x1080; the TV scales it up
+  defaultEye: [0, 0, 2.5]
+};
+try { Object.assign(SETTINGS, JSON.parse(localStorage.getItem("tvwindow.settings") || "{}")); } catch (e) {}
+
+var KEY_OK = 13, KEY_BACK = 461, KEY_LEFT = 37, KEY_UP = 38, KEY_RIGHT = 39, KEY_DOWN = 40, KEY_RED = 403, KEY_GREEN = 404, KEY_YELLOW = 405, KEY_BLUE = 406;
+// Per level: One Euro min cutoff for x/y (Hz; distance gets half), speed coefficient, and the
+// time constant (ms) with which the drawn viewpoint glides toward the tracked one between updates.
+var SMOOTHING = [[0.25, 0.2, 110], [0.12, 0.1, 160], [0.06, 0.06, 240], [0.03, 0.04, 350], [0.015, 0.03, 500], [0.008, 0.02, 700]];
+var canvas = document.getElementById("c");
+var hud = document.getElementById("hud");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+function applyRenderScale() {
+  var w = Math.round(1920 * SETTINGS.renderScale), h = Math.round(1080 * SETTINGS.renderScale);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+applyRenderScale();
+
+// ---------- tracking ----------
+
+function OneEuro(minCutoff, beta) {
+  this.minCutoff = minCutoff; this.beta = beta || 0.7; this.value = null; this.velocity = 0; this.last = 0;
+}
+OneEuro.prototype.alpha = function (cutoff, dt) { var tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); };
+OneEuro.prototype.update = function (x, t) {
+  if (this.value === null) { this.value = x; this.velocity = 0; this.last = t; return x; }
+  var dt = Math.max(t - this.last, 1e-3);
+  this.last = t;
+  this.velocity += this.alpha(1, dt) * ((x - this.value) / dt - this.velocity);
+  this.value += this.alpha(this.minCutoff + this.beta * Math.abs(this.velocity), dt) * (x - this.value);
+  return this.value;
+};
+
+// Eye midpoint in metres from one packet; `spacing` is the (steadied) eye spacing in pixels.
+function eyePosition(p, spacing) {
+  var focal = (p.width / 2) / Math.tan(SETTINGS.cameraHfovDeg * Math.PI / 360);
+  var z = focal * SETTINGS.eyeSpacing / Math.max(spacing, 1);
+  var x = (p.eyeX - p.width / 2) * z / focal, y = (p.eyeY - p.height / 2) * z / focal;
+  var tilt = SETTINGS.cameraTiltDeg * Math.PI / 180;
+  var down = y * Math.cos(tilt) + z * Math.sin(tilt), forward = z * Math.cos(tilt) - y * Math.sin(tilt);
+  return [-x, SETTINGS.cameraY - down, SETTINGS.cameraZ + forward];  // the camera's right is your left
+}
+
+var tracker = {
+  filters: [], eye: SETTINGS.defaultEye.slice(), shown: SETTINGS.defaultEye.slice(), held: null, faceRatio: 0, lastFrame: 0,
+  lastSeen: 0, latest: null, jump: [], packets: 0, rejected: 0,
+  setSmoothing: function (level) {
+    SETTINGS.smoothingLevel = Math.max(0, Math.min(SMOOTHING.length - 1, level));
+    var p = SMOOTHING[SETTINGS.smoothingLevel];
+    // Distance comes from a size in pixels, the noisiest measurement: smooth it four times as hard.
+    this.filters = [new OneEuro(p[0], p[1]), new OneEuro(p[0], p[1]), new OneEuro(p[0] / 4, p[1] / 4)];
+    saveViewerSettings();
+  },
+  plausible: function (raw) {
+    if (!(raw[2] > 0.3 && raw[2] < 6 && Math.abs(raw[0]) < 3 && Math.abs(raw[1]) < 2.5)) return false;
+    if (this.filters[0].value === null || performance.now() - this.lastSeen > 1500) return true;
+    var far = Math.max.apply(null, raw.map(function (v, i) { return Math.abs(v - this.eye[i]); }, this));
+    if (far < 0.5) { this.jump = []; return true; }
+    // A jump: only believe it once 3 frames in a row agree (you really moved).
+    var prev = this.jump[this.jump.length - 1];
+    if (prev && Math.max.apply(null, raw.map(function (v, i) { return Math.abs(v - prev[i]); })) > 0.3) this.jump = [];
+    this.jump.push(raw);
+    if (this.jump.length < 3) return false;
+    this.jump = [];
+    this.filters.forEach(function (f) { f.value = null; });
+    return true;
+  },
+  onPacket: function (p) {
+    this.latest = p; this.packets++;
+    if (!p.found) return;
+    // Steadier distance: the face box is ~3x wider than the eye spacing, so it's less noisy in
+    // relative terms. Learn the ratio between the two slowly, and average both estimates.
+    var spacing = p.eyeDist, c = p.corners;
+    var faceWidth = c ? Math.hypot(c[2] - c[0], c[3] - c[1]) : p.faceW;  // unaffected by head tilt
+    if (faceWidth) {
+      var ratio = faceWidth / p.eyeDist;
+      this.faceRatio = this.faceRatio ? this.faceRatio + 0.02 * (ratio - this.faceRatio) : ratio;
+      spacing = 0.5 * (p.eyeDist + faceWidth / this.faceRatio);
+    }
+    var raw = eyePosition(p, spacing);
+    if (!this.plausible(raw)) { this.rejected++; return; }
+    var t = p.capturedMs / 1000;
+    this.eye = this.filters.map(function (f, i) { return f.update(raw[i], t); });
+    this.lastSeen = performance.now();
+  },
+  current: function () {
+    var now = performance.now(), dt = this.lastFrame ? Math.min(now - this.lastFrame, 100) : 16;
+    this.lastFrame = now;
+    var target;
+    if (now - this.lastSeen > 300) {
+      // Face lost (or not found yet): hold the last tracked viewpoint, without extrapolating.
+      target = this.eye;
+    } else {
+      // Carry on along the tracked velocity since the last update, plus the prediction,
+      // so the target moves smoothly between the tracker's 15-20 updates a second.
+      var ahead = (now - this.lastSeen + SETTINGS.predictMs) / 1000;
+      target = this.eye.map(function (e, i) { return e + this.filters[i].velocity * ahead; }, this);
+    }
+    // Dead zone: ignore wobble smaller than 12 mm sideways / 8 cm in depth, so a still head gives
+    // a perfectly still view; bigger moves pass through (minus the dead zone).
+    if (!this.held) this.held = target.slice();
+    var bands = [0.012, 0.012, 0.08], held = this.held;
+    target.forEach(function (t, i) {
+      var d = t - held[i];
+      if (Math.abs(d) > bands[i]) held[i] += d - (d > 0 ? bands[i] : -bands[i]);
+    });
+    var k = 1 - Math.exp(-dt / SMOOTHING[SETTINGS.smoothingLevel][2]);
+    this.shown = this.shown.map(function (v, i) { return v + k * (held[i] - v); });
+    return this.shown;
+  }
+};
+tracker.setSmoothing(SETTINGS.smoothingLevel);
+
+// The viewer's own choices (smoothing, parallax) are kept on the TV across launches.
+function saveViewerSettings() {
+  try {
+    localStorage.setItem("tvwindow.settings", JSON.stringify({ smoothingLevel: SETTINGS.smoothingLevel, parallax: SETTINGS.parallax }));
+  } catch (e) {}
+}
+
+// Scales your movement around your usual viewpoint (defaultEye, from calibration): 0.5 moves the
+// view half as far as you do, and standing at that spot always gives the true view.
+function withParallax(eye) {
+  var g = SETTINGS.parallax, r = SETTINGS.defaultEye;
+  return [r[0] + (eye[0] - r[0]) * g, r[1] + (eye[1] - r[1]) * g, Math.max(0.3, r[2] + (eye[2] - r[2]) * g)];
+}
+
+// Opens on the sphere unless launched with {"view": "camera"} (or "grid"); a relaunch can switch views too.
+function launchSource(params) {
+  try { var s = JSON.parse(params || "{}").source; return s === "phone" || s === "webcam" ? s : null; } catch (e) { return null; }
+}
+var hashParts = location.hash.slice(1).split("&"), hashOptions = {};
+hashParts.forEach(function (p) { var kv = p.split("="); if (kv.length === 2) hashOptions[kv[0]] = kv[1]; else hashOptions.view = p; });
+// Opened from the launcher it keeps the source you last chose, so the phone's calibration carries on.
+function savedSource() { try { return localStorage.getItem("tvwindow.source"); } catch (e) { return null; } }
+function keepSource() { try { localStorage.setItem("tvwindow.source", source); } catch (e) {} }
+var source = launchSource(window.PalmSystem && PalmSystem.launchParams) || launchSource(JSON.stringify(hashOptions)) ||
+  launchSource(JSON.stringify({ source: savedSource() })) || "webcam";
+keepSource();
+var phone = new PhoneTracker(SETTINGS.defaultEye), markerShown = false, markerControlSeq = -1;
+var phoneRate = 0, lastPhoneCount = 0, lastPhoneAck = 0, configuredSession = null, lastMarkerStatus = 0;
+function sendJSON(p) { if (socket && socket.readyState === 1) socket.send(JSON.stringify(p)); }
+function phoneConfig(type) {
+  return { type: type || "phone_config", v: 1, session: phone.session, source: source,
+    screenW: SETTINGS.screenW, screenH: SETTINGS.screenH, marker: MARKER, revision: phone.revision };
+}
+function markerDisplay(show) {
+  markerShown = show;
+  var node = document.getElementById("marker");
+  node.style.display = show ? "flex" : "none";
+  // DOM/CSS viewport pixels, independent of the reduced-resolution WebGL canvas.
+  node.firstChild.style.width = (100 * MARKER.width / SETTINGS.screenW) + "vw";
+  node.firstChild.style.height = (100 * MARKER.height / SETTINGS.screenH) + "vh";
+}
+function setSource(s) {
+  if (s !== "phone" && s !== "webcam") return;
+  var held = source === "phone" ? phone.shown : withParallax(tracker.shown);
+  source = s; phone.resetView(held); markerDisplay(false);
+  keepSource();
+  if (source === "webcam") { tracker.filters.forEach(function (f) { f.value = null; }); tracker.held = null; tracker.lastSeen = 0; }
+  sendJSON({ type: "source", source: source });
+  if (phone.session) sendJSON(phoneConfig());
+  setView(view);
+}
+var VIEWS = ["camera", "ball", "grid"];
+var view = launchView(window.PalmSystem && PalmSystem.launchParams) ||
+           launchView(JSON.stringify(hashOptions)) || "ball";  // index.html#camera in a desktop browser
+var socket = null, cameraFrame = null, cameraFrames = 0, connected = false;
+// The conversation with the voice assistant (yellow key), and its voice levels for the orb.
+var voiceState = "off", voiceLevels = { ai: { target: 0, at: 0, env: 0 }, you: { target: 0, at: 0, env: 0 } };
+function onLevel(who, rms) {
+  // RMS 0..1 -> 0..1 on a log scale: -45 dBFS is silent, -15 dBFS is full.
+  var db = 20 * Math.log(Math.max(rms, 1e-5)) / Math.LN10;
+  voiceLevels[who].target = Math.max(0, Math.min(1, (db + 45) / 30));
+  voiceLevels[who].at = performance.now();
+}
+function updateVoiceEnvelopes(dt) {  // quick to rise, slower to fall, like a VU meter
+  ["ai", "you"].forEach(function (who) {
+    var v = voiceLevels[who], target = performance.now() - v.at < 200 ? v.target : 0;
+    v.env += (target - v.env) * (1 - Math.exp(-dt / (target > v.env ? 25 : 180)));
+  });
+}
+function launchView(params) {
+  try {
+    var v = JSON.parse(params || "{}").view;
+    if (v === "window") v = "ball";
+    return VIEWS.indexOf(v) >= 0 ? v : null;
+  } catch (e) { return null; }
+}
+function setView(v) {
+  view = v;
+  if (socket && socket.readyState === 1) socket.send(view === "camera" && source === "webcam" ? "camera on" : "camera off");
+}
+document.addEventListener("webOSRelaunch", function (e) {
+  var v = launchView(window.PalmSystem && PalmSystem.launchParams) || launchView(JSON.stringify(e.detail || {}));
+  if (v) setView(v);
+  var s = launchSource(window.PalmSystem && PalmSystem.launchParams) || launchSource(JSON.stringify(e.detail || {}));
+  if (s) setSource(s);
+});
+function connect() {
+  socket = new WebSocket("ws://127.0.0.1:5006");
+  socket.binaryType = "arraybuffer";
+  socket.onopen = function () {
+    connected = true; configuredSession = null;
+    sendJSON({ type: "source", source: source }); setView(view);
+  };
+  socket.onmessage = function (e) {
+    if (typeof e.data === "string") {
+      var p;
+      try { p = JSON.parse(e.data); } catch (err) { return; }
+      if (!p || typeof p !== "object") return;
+      if (p.type === "settings") {
+        Object.keys(p.settings).forEach(function (k) {
+          if (k !== "smoothingLevel" && k !== "parallax") SETTINGS[k] = p.settings[k];
+        });
+        scene = buildScene(); applyRenderScale();
+        if (!tracker.lastSeen) tracker.eye = tracker.shown = SETTINGS.defaultEye.slice();
+        if (!phone.latest) phone.shown = phone.raw = SETTINGS.defaultEye.slice();
+        if (phone.session) sendJSON(phoneConfig());
+      } else if (p.type === "level" && p.level) {
+        if (p.level.ai != null) onLevel("ai", p.level.ai);
+        if (p.level.you != null) onLevel("you", p.level.you);
+      } else if (p.type === "voice") voiceState = p.voice;
+      else if (p.type === "error") hud.textContent = "tracker: " + p.error;
+      else if (p.type === "webcam" && source === "webcam") tracker.onPacket(p);
+      else if (p.type === "phone_pose" || p.type === "phone_status") {
+        if (phone.receive(p, performance.now() / 1000) && configuredSession !== phone.session) {
+          markerDisplay(false); markerControlSeq = -1; configuredSession = phone.session; sendJSON(phoneConfig());
+        }
+      } else if (p.type === "phone_pong") phone.pong(p, performance.now() / 1000);
+      else if (p.type === "calibration_request" && p.session === phone.session) {
+        if (p.controlSeq < markerControlSeq) return;
+        markerControlSeq = p.controlSeq;
+        var markerImage = document.getElementById("marker").firstChild;
+        var show = p.action === "show" && source === "phone" && p.revision >= phone.revision && markerImage.complete && markerImage.naturalWidth > 0;
+        markerDisplay(show);
+        var ack = phoneConfig("calibration_ack");
+        ack.requestID = p.requestID; ack.action = p.action; ack.shown = show;
+        sendJSON(ack);
+      }
+    } else if (source === "webcam") {
+      var bytes = new Uint8Array(e.data), prefix = "camera_preview\n", valid = bytes.length > prefix.length;
+      for (var i = 0; i < prefix.length; i++) if (bytes[i] !== prefix.charCodeAt(i)) valid = false;
+      if (valid) { cameraFrame = bytes.subarray(prefix.length); cameraFrames++; }
+    }
+  };
+  socket.onclose = function () { connected = false; phone.pose = null; markerDisplay(false); setTimeout(connect, 1000); };
+
+}
+connect();
+
+// ---------- drawing ----------
+
+function shader(type, source) {
+  var s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(vs, fs, attributes) {
+  var p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+  attributes.forEach(function (name, i) { gl.bindAttribLocation(p, i, name); });
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+var colourProgram = program(
+  "attribute vec3 position; attribute vec3 color; uniform mat4 mvp; varying vec3 v;" +
+  "void main(){ v = color; gl_Position = mvp * vec4(position, 1.0); gl_PointSize = 14.0; }",
+  "precision mediump float; varying vec3 v; void main(){ gl_FragColor = vec4(v, 1.0); }", ["position", "color"]);
+var textureProgram = program(
+  "attribute vec2 position; attribute vec2 uv; varying vec2 v; void main(){ v = uv; gl_Position = vec4(position, 0.0, 1.0); }",
+  "precision mediump float; uniform sampler2D image; varying vec2 v; void main(){ gl_FragColor = texture2D(image, v); }",
+  ["position", "uv"]);
+var mvpLocation = gl.getUniformLocation(colourProgram, "mvp");
+var IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+function buildScene() {
+  var w = SETTINGS.screenW / 2, h = SETTINGS.screenH / 2, d = SETTINGS.boxDepth, lines = [], solids = [], z, x, y;
+  function line(a, b) {
+    [a, b].forEach(function (p) {
+      var shade = 0.35 + 0.65 * (1 + p[2] / d);
+      lines.push(p[0], p[1], p[2], 0.2 * shade, 0.8 * shade, shade);
+    });
+  }
+  for (z = 0; z >= -d - 1e-6; z -= 0.1) {
+    line([-w, -h, z], [w, -h, z]); line([-w, h, z], [w, h, z]); line([-w, -h, z], [-w, h, z]); line([w, -h, z], [w, h, z]);
+  }
+  for (x = -w; x <= w + 1e-6; x += 0.1) { line([x, -h, 0], [x, -h, -d]); line([x, h, 0], [x, h, -d]); line([x, -h, -d], [x, h, -d]); }
+  for (y = -h; y <= h + 1e-6; y += 0.1) { line([-w, y, 0], [-w, y, -d]); line([w, y, 0], [w, y, -d]); line([-w, y, -d], [w, y, -d]); }
+  var cubes = [[-0.45, 0.15, -0.9, 0.16, [1, 0.35, 0.3]], [0.35, -0.12, -0.5, 0.14, [0.3, 1, 0.45]],
+               [-0.1, -0.2, -0.2, 0.12, [1, 0.85, 0.2]], [0.15, 0.18, 0.15, 0.10, [0.9, 0.4, 1]]];
+  cubes.forEach(function (c) {
+    lines.push(c[0], c[1], c[2], 0.9, 0.9, 0.9, c[0], c[1], -d, 0.9, 0.9, 0.9);  // string to the back wall
+    var s = c[3] / 2;
+    [[1, [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]]], [0.5, [[s, -s, -s], [-s, -s, -s], [-s, s, -s], [s, s, -s]]],
+     [0.75, [[-s, -s, -s], [-s, -s, s], [-s, s, s], [-s, s, -s]]], [0.75, [[s, -s, s], [s, -s, -s], [s, s, -s], [s, s, s]]],
+     [0.9, [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]]], [0.6, [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]]]
+    ].forEach(function (f) {
+      [0, 1, 2, 0, 2, 3].forEach(function (i) {
+        var p = f[1][i];
+        solids.push(c[0] + p[0], c[1] + p[1], c[2] + p[2], c[4][0] * f[0], c[4][1] * f[0], c[4][2] * f[0]);
+      });
+    });
+  });
+  return { lines: upload(lines), solids: upload(solids) };
+}
+function upload(data) {
+  var buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return { buffer: buffer, count: data.length / 6 };
+}
+var dynamicBuffer = gl.createBuffer();
+function drawColoured(item, mode) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, item.buffer);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.drawArrays(mode, 0, item.count);
+}
+function drawDynamic(data, mode) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynamicBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+  drawColoured({ buffer: dynamicBuffer, count: data.length / 6 }, mode);
+}
+
+function offAxis(eye) {
+  var w = SETTINGS.screenW / 2, h = SETTINGS.screenH / 2, n = 0.05, f = 10, ex = eye[0], ey = eye[1], ez = eye[2];
+  var l = (-w - ex) * n / ez, r = (w - ex) * n / ez, b = (-h - ey) * n / ez, t = (h - ey) * n / ez;
+  var p = [[2 * n / (r - l), 0, (r + l) / (r - l), 0], [0, 2 * n / (t - b), (t + b) / (t - b), 0],
+           [0, 0, -(f + n) / (f - n), -2 * f * n / (f - n)], [0, 0, -1, 0]];
+  var m = new Float32Array(16);
+  for (var row = 0; row < 4; row++) {
+    m[row] = p[row][0]; m[4 + row] = p[row][1]; m[8 + row] = p[row][2];
+    m[12 + row] = p[row][3] - (p[row][0] * ex + p[row][1] * ey + p[row][2] * ez);
+  }
+  return m;
+}
+
+var scene = buildScene();
+var cameraTexture = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+var quadBuffer = gl.createBuffer(), quadFor = "", HALF = 0.75;
+// The camera picture at full height in the middle of the 16:9 screen, mirrored like a selfie view.
+function fitQuad(width, height) {
+  if (quadFor === width + "x" + height) return;
+  quadFor = width + "x" + height;
+  HALF = (width / height) / (16 / 9);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-HALF, -1, 1, 1, HALF, -1, 0, 1, HALF, 1, 0, 0,
+                                                   -HALF, -1, 1, 1, HALF, 1, 0, 0, -HALF, 1, 1, 0]), gl.STATIC_DRAW);
+}
+
+function cameraToScreen(x, y, p) {  // camera pixels -> screen coordinates (mirrored)
+  return [HALF * (1 - 2 * x / p.width), 1 - 2 * y / p.height];
+}
+
+function drawCamera() {
+  if (source === "phone") return; // This view previews only the webcam source.
+  gl.disable(gl.DEPTH_TEST);
+  var info = tracker.latest, w = info && info.width / 2, h = info && info.height / 2;
+  if (cameraFrame && info && cameraFrame.length === w * h) {  // half-size 8-bit grey from facetrack
+    fitQuad(info.width, info.height);
+    gl.useProgram(textureProgram);
+    gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, w, h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, cameraFrame);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+  var p = tracker.latest;
+  gl.useProgram(colourProgram);
+  gl.uniformMatrix4fv(mvpLocation, false, IDENTITY);
+  if (p && p.found && p.box) {
+    var b = p.box, c = p.conf >= 80 ? [0.2, 1, 0.3] : [1, 0.85, 0.1], k = p.corners;
+    var points = k ? [[k[0], k[1]], [k[2], k[3]], [k[4], k[5]], [k[6], k[7]]]  // turned with the head
+                   : [[b[0], b[1]], [b[0] + b[2], b[1]], [b[0] + b[2], b[1] + b[3]], [b[0], b[1] + b[3]]];
+    var corners = points.map(function (q) { return cameraToScreen(q[0], q[1], p); });
+    var lines = [];
+    for (var i = 0; i < 4; i++) {
+      var a = corners[i], e = corners[(i + 1) % 4];
+      lines.push(a[0], a[1], 0, c[0], c[1], c[2], e[0], e[1], 0, c[0], c[1], c[2]);
+    }
+    drawDynamic(lines, gl.LINES);
+    var r = cameraToScreen(p.eyes[0], p.eyes[1], p), l = cameraToScreen(p.eyes[2], p.eyes[3], p);
+    drawDynamic([r[0], r[1], 0, 1, 0.3, 0.3, l[0], l[1], 0, 0.3, 0.6, 1], gl.POINTS);
+  }
+  gl.enable(gl.DEPTH_TEST);
+}
+
+function drawScene(eye) {
+  gl.useProgram(colourProgram);
+  gl.uniformMatrix4fv(mvpLocation, false, offAxis(eye));
+  drawColoured(scene.lines, gl.LINES);
+  drawColoured(scene.solids, gl.TRIANGLES);
+  drawStatusDot(eye);
+}
+
+// Status dot along the bottom edge: follows your head; green tracking, grey when nobody is found.
+function drawStatusDot(eye) {
+  gl.useProgram(colourProgram);
+  gl.uniformMatrix4fv(mvpLocation, false, IDENTITY);
+  var tracking = source === "phone" ? phone.pose && phone.age !== null && phone.age <= 0.1 && performance.now() / 1000 - phone.receivedAt <= 0.1 : performance.now() - tracker.lastSeen < 1500;
+  var c = tracking ? [0.2, 1, 0.3] : [0.5, 0.5, 0.5];
+  gl.disable(gl.DEPTH_TEST);
+  drawDynamic([Math.max(-0.95, Math.min(0.95, eye[0])), -0.93, 0, c[0], c[1], c[2]], gl.POINTS);
+  gl.enable(gl.DEPTH_TEST);
+}
+
+// ---------- the mirror sphere in a meadow ----------
+// A chrome sphere floating in front of a real landscape: a 360° photo (app/environment.js, made by
+// tools/make_environment.py). The landscape is infinitely far away, so through the window it shifts
+// with you like distant scenery, while the sphere, 2 m behind the glass, reflects all of it, including
+// what's behind you. Everything is ray-traced per pixel from your tracked eye position.
+
+var HIGHP = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT).precision > 0 ? "highp" : "mediump";
+// 2 m behind the glass, on the line from where you usually stand (defaultEye: 0.74 m up, 1.91 m out) through
+// the screen's centre, so that's where it appears.
+var BALL = { center: [0, -0.77, -2.0], radius: 0.21 };
+
+var screenQuad = gl.createBuffer();  // x, y, and two unused floats so both attributes have data
+gl.bindBuffer(gl.ARRAY_BUFFER, screenQuad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 0, 1, -1, 0, 0, 1, 1, 0, 0, -1, -1, 0, 0, 1, 1, 0, 0, -1, 1, 0, 0]), gl.STATIC_DRAW);
+function drawScreenQuad() {
+  gl.bindBuffer(gl.ARRAY_BUFFER, screenQuad);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+function uniforms(prog, names) {
+  var out = {};
+  names.forEach(function (n) { out[n] = gl.getUniformLocation(prog, n); });
+  return out;
+}
+
+// The landscape twice: a sharp flat image of what the window can show, and a cube map of all of it
+// for the reflections. Until both have loaded the view stays dark.
+var backgroundTexture = gl.createTexture(), envTexture = gl.createTexture(), envReady = 0;
+function loadImage(uri, done) {
+  var image = new Image();
+  image.onload = function () { done(image); };
+  image.src = uri;
+}
+if (window.ENVIRONMENT) {
+  loadImage(ENVIRONMENT.background, function (image) {
+    gl.bindTexture(gl.TEXTURE_2D, backgroundTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+    // Not a power of two, so no mipmaps; it's about one texel per screen pixel from where you stand.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    envReady++;
+  });
+  var cubeFaces = 0;
+  ENVIRONMENT.cube.forEach(function (uri, i) {
+    loadImage(uri, function (image) {
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, envTexture);
+      gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+      if (++cubeFaces < 6) return;
+      gl.generateMipmap(gl.TEXTURE_CUBE_MAP);  // the sphere squeezes the world small towards its rim
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      envReady++;
+    });
+  });
+}
+
+var sphereProgram = program([
+  "attribute vec2 position;",
+  "uniform vec3 eye; uniform vec2 halfSize; uniform vec4 tanRange;",  // the background image spans tx0..tx1, ty0..ty1
+  "varying vec3 ray, bgCoord;",
+  "void main() {",
+  "  ray = vec3(position * halfSize, 0.0) - eye;",  // from the eye to this point on the glass: linear across the screen
+  // Where the ray meets the background image's plane (tx, ty, -1), as a projective coordinate: s/q, t/q.
+  "  float q = -ray.z;",
+  "  bgCoord = vec3((ray.x - tanRange.x * q) / (tanRange.y - tanRange.x), (tanRange.w * q - ray.y) / (tanRange.w - tanRange.z), q);",
+  "  gl_Position = vec4(position, 0.0, 1.0);",
+  "}"].join("\n"), "precision " + HIGHP + " float;\n" + [
+  "varying vec3 ray, bgCoord;",
+  "uniform sampler2D background; uniform samplerCube env;",
+  "uniform vec3 eye, center, sun, sunColor; uniform float radius, pixel, time;",
+  "uniform float voice, listen, active;",  // the AI's voice level, yours, and whether a conversation is on (0..1)
+  "void main() {",
+  "  vec2 uv = bgCoord.xy / bgCoord.z, inner = min(uv, 1.0 - uv);",
+  "  vec3 col = texture2D(background, uv).rgb;",
+  "  float sharp = clamp(min(inner.x, inner.y) * 12.0, 0.0, 1.0);",
+  "  if (sharp < 1.0) col = mix(textureCube(env, ray).rgb, col, sharp);",  // far off to the side: the softer cube map, blended in gradually
+  "  vec3 rd = normalize(ray), oc = eye - center;",
+  "  float t0 = -dot(oc, rd), dist = length(oc + rd * t0);",  // closest approach to the sphere's centre
+  "  float px = pixel * t0 / length(ray);",                   // a screen pixel's size at that depth
+  // A soft light around the sphere that swells as the AI speaks, and glows faintly while a conversation is on.
+  "  col += vec3(0.75, 0.88, 1.0) * (0.05 * active + 0.45 * voice) * exp(-max(dist - radius, 0.0) / (0.025 + 0.03 * voice));",
+  "  float coverage = clamp((radius - dist) / px + 0.5, 0.0, 1.0);",
+  // Off the sphere, n points at the closest approach, which is the surface normal at the rim: the reflection
+  // lookup stays continuous across the silhouette, so the cube map's mip level is right there too.
+  "  float t = t0 - sqrt(max(radius * radius - dist * dist, 0.0));",
+  "  vec3 n = normalize(oc + rd * t), r = reflect(rd, n);",
+  "  vec3 mirror = textureCube(env, r).rgb;",
+  "  if (coverage > 0.0) {",
+  "    float facing = max(dot(-rd, n), 0.0), sd = max(dot(r, sun), 0.0);",
+  "    vec3 s = mirror * (0.78 + 0.22 * pow(1.0 - facing, 5.0));",  // chrome: a shade darker than the world, a perfect mirror at grazing angles
+  "    s += sunColor * (6.0 * pow(sd, 4000.0) + 0.35 * pow(sd, 250.0));",  // the sun's glint
+  "    s += vec3(0.6, 0.85, 1.0) * pow(1.0 - facing, 3.0) * (0.5 * listen * (0.7 + 0.3 * sin(time * 20.0)) + 0.6 * voice);",
+  "    col = mix(col, s * (1.0 + 0.25 * voice), coverage);",
+  "  }",
+  "  gl_FragColor = vec4(col, 1.0);",
+  "}"].join("\n"), ["position"]);
+var sphereU = uniforms(sphereProgram, ["eye", "halfSize", "tanRange", "background", "env", "center", "sun", "sunColor", "radius", "pixel",
+                                      "time", "voice", "listen", "active"]);
+
+// Seed fluff drifting in the sunlight at many depths: one sphere alone gives few depth cues; these help the window illusion.
+var moteProgram = program([
+  "attribute vec3 position; attribute vec3 color;",
+  "uniform mat4 mvp; uniform vec3 eye, center; uniform float radius, time; varying float a;",
+  "void main() {",
+  "  vec3 p = position + 0.03 * vec3(sin(time * 0.07 + color.x * 6.3), sin(time * 0.05 + color.y * 6.3), sin(time * 0.06 + color.z * 6.3));",
+  "  vec3 rd = p - eye; float L = length(rd); rd /= L;",
+  "  vec3 oc = eye - center; float b = dot(oc, rd), h = b * b - dot(oc, oc) + radius * radius;",
+  "  float hidden = (h > 0.0 && -b - sqrt(h) < L) ? 1.0 : 0.0;",  // behind the sphere
+  "  gl_Position = mvp * vec4(p, 1.0);",
+  "  gl_PointSize = mix(clamp(10.0 / L, 1.5, 8.0), 0.0, hidden);",
+  "  a = (1.0 - hidden) * (0.18 + 0.4 * color.x) * clamp(2.2 / L, 0.25, 1.0);",
+  "}"].join("\n"), [
+  "precision mediump float; varying float a;",
+  "void main() { vec2 q = gl_PointCoord * 2.0 - 1.0; if (a < 0.01) discard;",
+  "  gl_FragColor = vec4(vec3(1.0, 0.96, 0.86) * a * exp(-dot(q, q) * 3.0), 1.0); }"].join("\n"), ["position", "color"]);
+var moteU = uniforms(moteProgram, ["mvp", "eye", "center", "radius", "time"]);
+var motes = (function () {
+  var data = [];
+  // Through what the window shows from where you usually stand (as for BALL), from just in front of the
+  // glass to well past the sphere; the view widens with depth, and 1.3 leaves room to move.
+  for (var i = 0; i < 220; i++) {
+    var z = 0.25 - Math.random() * 3.5, spread = 1.3 * (1.91 - z) / 1.91;
+    data.push((Math.random() - 0.5) * 1.43 * spread, 0.74 * z / 1.91 + (Math.random() - 0.5) * 0.8 * spread, z,
+              Math.random(), Math.random(), Math.random());
+  }
+  return upload(data);
+})();
+
+var lastBallFrame = 0, activeGlow = 0;
+
+function drawBall(eye, now) {
+  var time = now / 1000, dt = lastBallFrame ? Math.min((now - lastBallFrame) / 1000, 0.1) : 0.016;
+  lastBallFrame = now;
+  var center = [BALL.center[0], BALL.center[1] + 0.015 * Math.sin(time * 0.7), BALL.center[2]];
+  updateVoiceEnvelopes(dt * 1000);
+  activeGlow += ((voiceState === "on" ? 1 : 0) - activeGlow) * (1 - Math.exp(-dt / 0.4));
+  gl.disable(gl.DEPTH_TEST);
+  if (envReady === 2) {
+    gl.useProgram(sphereProgram);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, envTexture);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, backgroundTexture);
+    gl.uniform1i(sphereU.background, 0);
+    gl.uniform1i(sphereU.env, 1);
+    gl.uniform4f(sphereU.tanRange, ENVIRONMENT.tanX[0], ENVIRONMENT.tanX[1], ENVIRONMENT.tanY[0], ENVIRONMENT.tanY[1]);
+    gl.uniform3fv(sphereU.sun, ENVIRONMENT.sun);
+    gl.uniform3fv(sphereU.sunColor, ENVIRONMENT.sunColor);
+    gl.uniform3fv(sphereU.eye, eye);
+    gl.uniform3fv(sphereU.center, center);
+    gl.uniform1f(sphereU.radius, BALL.radius * (1 + 0.03 * voiceLevels.ai.env));  // it breathes as the AI speaks
+    gl.uniform1f(sphereU.pixel, SETTINGS.screenW / canvas.width);
+    gl.uniform1f(sphereU.time, time);
+    gl.uniform2f(sphereU.halfSize, SETTINGS.screenW / 2, SETTINGS.screenH / 2);
+    gl.uniform1f(sphereU.voice, voiceLevels.ai.env);
+    gl.uniform1f(sphereU.listen, voiceLevels.you.env * (voiceState === "on" ? 1 : 0));
+    gl.uniform1f(sphereU.active, activeGlow);
+    drawScreenQuad();
+  }
+  gl.useProgram(moteProgram);
+  gl.uniformMatrix4fv(moteU.mvp, false, offAxis(eye));
+  gl.uniform3fv(moteU.eye, eye);
+  gl.uniform3fv(moteU.center, center);
+  gl.uniform1f(moteU.radius, BALL.radius);
+  gl.uniform1f(moteU.time, time);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  drawColoured(motes, gl.POINTS);
+  gl.disable(gl.BLEND);
+  if (showInfo) drawStatusDot(eye);
+  gl.enable(gl.DEPTH_TEST);
+}
+
+// ---------- loop ----------
+
+var renderTimes = [], previousDraw = 0, frameP50 = 0, frameP95 = 0;
+var lastStatsReport = 0, showInfo = true, frames = 0, fps = 0, statsStart = performance.now(), lastPackets = 0, lastCamera = 0, rate = 0, cameraRate = 0;
+gl.enableVertexAttribArray(0);
+gl.enableVertexAttribArray(1);
+gl.enable(gl.DEPTH_TEST);
+gl.clearColor(0, 0, 0.03, 1);
+
+function frame(now) {
+  if (previousDraw) renderTimes.push(now - previousDraw);
+  previousDraw = now;
+  var seconds = now / 1000;
+  var ping = phone.ping(seconds); if (ping) sendJSON(ping);
+  if (phone.session && seconds - lastPhoneAck >= 1) {
+    lastPhoneAck = seconds;
+    var ack = phoneConfig("phone_ack"); ack.seq = phone.seq; ack.markerShown = markerShown;
+    sendJSON(ack);
+  }
+  if (markerShown && seconds - phone.receivedAt > 3) markerDisplay(false);
+  if (markerShown && seconds - lastMarkerStatus >= 0.2) {  // the phone's calibration progress, under the marker
+    lastMarkerStatus = seconds;
+    var c = phone.latest || {};
+    document.getElementById("markerStatus").textContent = c.calibReason ? "view " + Math.min(3, (c.calibStep || 0) + 1) + "/3  ·  " +
+      Math.round(100 * (c.calibProgress || 0)) + "%  ·  marker tracked " + Math.round(100 * (c.markerRatio || 0)) + "%  ·  " +
+      (c.calibText || "") : "waiting for the phone";
+  }
+  var eye = source === "phone" ? phone.current(seconds, SETTINGS.drawToPhotonMs, SETTINGS.phonePrediction) : withParallax(tracker.current());
+  if (!markerShown) {
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (view === "camera") drawCamera(); else if (view === "grid") drawScene(eye); else drawBall(eye, now);
+  }
+  ["rawEye", "predictedEye"].forEach(function (id, i) {
+    var node = document.getElementById(id), point = i ? phone.shown : phone.raw;
+    node.style.display = source === "phone" && view === "grid" && !markerShown ? "block" : "none";
+    // Fixed diagnostic projection: reflect eye Z behind the glass, project from (0,0,2).
+    // Unlike the tracked scene camera, this keeps both raw/predicted indicators visible.
+    var k = 2 / Math.max(0.1, 2 + point[2]);
+    node.style.left = (50 + 100 * point[0] * k / SETTINGS.screenW) + "%";
+    node.style.top = (50 - 100 * point[1] * k / SETTINGS.screenH) + "%";
+  });
+  frames++;
+  if (now - statsStart >= 1000) {
+    renderTimes.sort(function (a, b) { return a - b; });
+    frameP50 = renderTimes[Math.floor(renderTimes.length * 0.50)] || 0;
+    frameP95 = renderTimes[Math.floor(renderTimes.length * 0.95)] || 0; renderTimes = [];
+    phoneRate = (phone.count - lastPhoneCount) * 1000 / (now - statsStart); lastPhoneCount = phone.count;
+    fps = frames * 1000 / (now - statsStart);
+    rate = (tracker.packets - lastPackets) * 1000 / (now - statsStart);
+    cameraRate = (cameraFrames - lastCamera) * 1000 / (now - statsStart);
+    lastPackets = tracker.packets; lastCamera = cameraFrames; frames = 0; statsStart = now;
+    if (socket && socket.readyState === 1 && Math.floor(now / 5000) !== lastStatsReport) {
+      lastStatsReport = Math.floor(now / 5000);  // so the relay's log shows how the scene performs
+      socket.send("stats source=" + source + " view=" + view + " fps=" + fps.toFixed(1) + " frameP50/P95=" + frameP50.toFixed(1) + "/" + frameP95.toFixed(1) + "ms tracker=" + rate.toFixed(1) + "/s" +
+        (source === "phone" ? " " + phone.diagnostics(seconds, phoneRate).replace(/\n/g, " | ") : ""));
+    }
+  }
+  if (showInfo) {
+    var p = tracker.latest || {}, tracking = now - tracker.lastSeen < 1500;
+    hud.textContent = (connected ? "" : "waiting for tracker (relay.py)…\n") +
+      view + " view · " + source + " (blue)  ·  " + (tracking ? "tracking" : "no face") + "  ·  conversation " + voiceState + " (yellow)" +
+      (view === "camera" ? "  ·  camera " + cameraRate.toFixed(0) + " fps" : "") +
+      "\n" +
+      "eye  x " + eye[0].toFixed(2) + "  y " + eye[1].toFixed(2) + "  z " + eye[2].toFixed(2) + " m\n" +
+      "tracker " + rate.toFixed(0) + "/s  detect " + (p.detectMs == null ? "-" : p.detectMs.toFixed(0)) + " ms  age " +
+      (p.sentMs ? (p.sentMs - p.capturedMs).toFixed(0) : "-") + " ms" + (p.found ? "  conf " + p.conf + (p.roll != null ? "  tilt " + p.roll.toFixed(0) + "°" : "") : "") + "\n" +
+      "render " + fps.toFixed(0) + " fps  ·  smoothing " + SETTINGS.smoothingLevel + "/5 (◀ ▶)  ·  parallax " +
+      SETTINGS.parallax.toFixed(2) + " (red/green)";
+    if (source === "phone") hud.textContent = (connected ? "" : "relay disconnected\n") + view + " · phone (blue) · conversation " + voiceState +
+      "\n" + phone.diagnostics(seconds, phoneRate) + "\neye " + eye.map(function (v) { return v.toFixed(3); }).join("  ") +
+      " m · gain 1.00 · render " + fps.toFixed(0) + " fps · frame p50/p95 " + frameP50.toFixed(1) + "/" + frameP95.toFixed(1) + " ms\n" +
+      (view === "camera" ? "Camera preview requires webcam source (Blue)" : "orange=raw cyan=predicted (fixed diagnostic projection)");
+
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+document.addEventListener("keydown", function (e) {
+  if (e.keyCode === KEY_OK) {
+    setView(VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length]);
+  } else if (e.keyCode === KEY_BLUE) {
+    setSource(source === "phone" ? "webcam" : "phone");
+  } else if (source === "webcam" && (e.keyCode === KEY_LEFT || e.keyCode === KEY_RIGHT)) {
+    tracker.setSmoothing(SETTINGS.smoothingLevel + (e.keyCode === KEY_RIGHT ? 1 : -1));
+  } else if (e.keyCode === KEY_YELLOW) {
+    if (socket && socket.readyState === 1) {
+      socket.send(voiceState === "off" ? "voice start" : "voice stop");
+      voiceState = voiceState === "off" ? "starting" : "ending";
+    }
+  } else if (source === "webcam" && (e.keyCode === KEY_RED || e.keyCode === KEY_GREEN)) {
+    SETTINGS.parallax = Math.max(0.1, Math.min(1.5, Math.round((SETTINGS.parallax + (e.keyCode === KEY_GREEN ? 0.1 : -0.1)) * 10) / 10));
+    saveViewerSettings();
+  } else if (e.keyCode === KEY_UP || e.keyCode === KEY_DOWN) {
+    showInfo = !showInfo;
+    hud.style.display = document.getElementById("help").style.display = showInfo ? "" : "none";
+  } else if (e.keyCode === KEY_BACK) {
+    if (window.PalmSystem && window.PalmSystem.platformBack) window.PalmSystem.platformBack(); else window.close();
+  }
+  e.preventDefault();
+});
+</script>
+</body>
+</html>

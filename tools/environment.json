@@ -1,0 +1,12 @@
+{
+  "panorama": "third_party/polyhaven-lilienstein/lilienstein.jpg",
+  "hdr": "third_party/polyhaven-lilienstein/lilienstein_1k.hdr",
+  "credit": "Lilienstein by Andreas Mischok, Poly Haven (CC0)",
+  "forwardU": 0.84,
+  "horizonY": -0.15,
+  "tanX": [-1.25, 1.25],
+  "tanY": [-1.45, 0.45],
+  "pixelsPerTan": 1200,
+  "cubeSize": 1024,
+  "quality": 88
+}

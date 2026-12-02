@@ -1,0 +1,4 @@
+{
+  "Arducam OV9281 USB Camera": "--size 1280x800 --half --rotate 180 --fine",
+  "default": ""
+}
